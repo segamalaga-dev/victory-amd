@@ -1,0 +1,128 @@
+From 48ba06743af3c1e7e7db5ab97741ca9234165684 Mon Sep 17 00:00:00 2001
+From: segamalaga-dev <332602833+segamalaga-dev@users.noreply.github.com>
+Date: Mon, 30 Nov 2026 23:54:47 +0100
+Subject: [PATCH] Recycle submission upload buffers by size class
+
+---
+ crates/victory-gpu/src/host/send.rs | 83 ++++++++++++++++++++++-------
+ 1 file changed, 64 insertions(+), 19 deletions(-)
+
+diff --git a/crates/victory-gpu/src/host/send.rs b/crates/victory-gpu/src/host/send.rs
+index f9a1fb6..7f011a4 100644
+--- a/crates/victory-gpu/src/host/send.rs
++++ b/crates/victory-gpu/src/host/send.rs
+@@ -116,7 +116,59 @@ pub(super) struct Memory {
+ unsafe impl Send for Memory {}
+ 
+ /// What submissions that have run gave back.
+-static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
++static SPARE: Mutex<SparePool> = Mutex::new(SparePool::new());
++
++// Allocations are rounded to powers of two. Bit n is set while the
++// 2^n-byte bucket has a buffer available.
++struct SparePool {
++    buckets: [Vec<Memory>; u64::BITS as usize],
++    occupied: u64,
++    bytes: u64,
++}
++
++impl SparePool {
++    const fn new() -> Self {
++        Self {
++            buckets: [const { Vec::new() }; u64::BITS as usize],
++            occupied: 0,
++            bytes: 0,
++        }
++    }
++
++    fn put(&mut self, memory: Memory) {
++        debug_assert!(memory.size.is_power_of_two());
++        let class = memory.size.ilog2();
++        self.bytes += memory.size;
++        self.occupied |= 1 << class;
++        self.buckets[class as usize].push(memory);
++    }
++
++    fn pop(&mut self, class: u32) -> Memory {
++        let bucket = &mut self.buckets[class as usize];
++        let memory = bucket.pop().expect("occupied spare bucket");
++        self.bytes -= memory.size;
++        if bucket.is_empty() {
++            self.occupied &= !(1 << class);
++        }
++        memory
++    }
++
++    fn take(&mut self, size: u64) -> Option<Memory> {
++        let minimum = size.checked_next_power_of_two()?;
++        let fits = self.occupied & !(minimum - 1);
++        // Each bit represents a size in bytes, so masking by minimum - 1
++        // excludes every smaller class.
++        (fits != 0).then(|| self.pop(fits.trailing_zeros()))
++    }
++
++    fn trim_to(&mut self, cap: u64) -> Vec<Memory> {
++        let mut dropped = Vec::new();
++        while self.bytes > cap {
++            dropped.push(self.pop(self.occupied.ilog2()));
++        }
++        dropped
++    }
++}
+ 
+ /// At most this much is kept: 128 MiB on tight-RAM hosts (enough for two
+ /// 64 MiB in-flight upload buffers without per-frame CreateCommittedResource
+@@ -162,9 +214,8 @@ static DIRECT_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::ato
+ fn memory(host: &Host, size: u64) -> Option<Memory> {
+     {
+         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+-        let fit = spare.iter().enumerate().filter(|(_, m)| m.size >= size).min_by_key(|(_, m)| m.size).map(|(i, _)| i);
+-        if let Some(i) = fit {
+-            return Some(spare.swap_remove(i));
++        if let Some(memory) = spare.take(size) {
++            return Some(memory);
+         }
+     }
+     // By doubles, so that the next of about this size finds it: what
+@@ -189,29 +240,23 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
+ /// The submission has run.
+ pub(super) fn give_back(memory: Memory) {
+     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+-    spare.push(memory);
+-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+-    while spare.iter().map(|m| m.size).sum::<u64>() > kept() {
+-        spare.remove(0);
+-    }
++    spare.put(memory);
++    let dropped = spare.trim_to(kept());
++    drop(spare);
++    drop(dropped);
+ }
+ 
+ pub(super) fn trim() {
++    // Keep warm upload buffers under moderate host pressure.
++    const WARM_CAP: u64 = 128 << 20;
+     let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+     if crate::residency::critical_commit() {
+-        let dropped = std::mem::take(&mut *spare);
++        let dropped = std::mem::replace(&mut *spare, SparePool::new());
++        drop(spare);
+         drop(dropped);
+         return;
+     }
+-    // Under moderate host pressure, keep up to 128 MiB of warm upload ring
+-    // buffers so active frames do not thrash `CreateCommittedResource` across
+-    // in-flight submissions.
+-    const WARM_CAP: u64 = 128 << 20;
+-    spare.sort_by_key(|m| std::cmp::Reverse(m.size));
+-    let mut dropped = Vec::new();
+-    while spare.iter().map(|m| m.size).sum::<u64>() > WARM_CAP {
+-        dropped.push(spare.remove(0));
+-    }
++    let dropped = spare.trim_to(WARM_CAP);
+     drop(spare);
+     drop(dropped);
+ }
+-- 
+2.56.1
+
